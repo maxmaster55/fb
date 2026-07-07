@@ -50,11 +50,6 @@ on_signal(int sig)
     g_running = 0;
 }
 
-/*
- * Creates the (privileged) Screen context and queries the real, current
- * resolution of the primary display. Must be called before
- * screen_capture_init() so we know the true width/height up front.
- */
 static int
 screen_query_display_size(uint32_t *out_width, uint32_t *out_height)
 {
@@ -80,7 +75,7 @@ screen_query_display_size(uint32_t *out_width, uint32_t *out_height)
         free(displays);
         return -1;
     }
-    g_display = displays[0]; /* primary/first display */
+    g_display = displays[0];
     free(displays);
 
     int actual_size[2] = { 0, 0 };
@@ -106,7 +101,6 @@ screen_query_display_size(uint32_t *out_width, uint32_t *out_height)
     return 0;
 }
 
-/* Creates the actual capture pixmap/buffer at the given (real) size. */
 static int
 screen_capture_init(uint32_t width, uint32_t height)
 {
@@ -140,17 +134,20 @@ screen_capture_init(uint32_t width, uint32_t height)
     return 0;
 }
 
-/*
- * Captures the current composited display into our pixmap buffer, then
- * copies it row-by-row into `dest` (a shared-memory framebuffer slot),
- * accounting for the Screen buffer's stride possibly differing from ours.
- */
 static int
 screen_capture_frame(uint8_t *dest,
                      uint32_t width,
                      uint32_t height,
                      uint32_t dest_stride)
 {
+    static int first_call = 1;
+    if (first_call) {
+        fprintf(stderr, "screen_capture_frame: calling first screen_read_display "
+                        "(if this is the last line printed, it is BLOCKING here - "
+                        "likely no scanout framebuffer on this virtual-display "
+                        "Screen config)\n");
+    }
+
     errno = 0;
 
     if (screen_read_display(g_display,
@@ -165,6 +162,22 @@ screen_capture_frame(uint8_t *dest,
         return -1;
     }
 
+    if (first_call) {
+        fprintf(stderr, "screen_capture_frame: first screen_read_display "
+                        "RETURNED ok - capture path works\n");
+        first_call = 0;
+    }
+
+    static uint32_t sample_count = 0;
+    if (++sample_count % 30 == 0) {
+        uint8_t *p0 = g_capture_ptr;
+        uint8_t *p1 = g_capture_ptr + (size_t)(height / 2) * (uint32_t)g_capture_stride;
+        fprintf(stderr,
+            "capture sample: stride=%d px[0,0]=%02x%02x%02x%02x px[mid]=%02x%02x%02x%02x\n",
+            g_capture_stride, p0[0], p0[1], p0[2], p0[3],
+            p1[0], p1[1], p1[2], p1[3]);
+    }
+
     for (uint32_t y = 0; y < height; y++) {
         memcpy(dest + (size_t)y * dest_stride,
                g_capture_ptr + (size_t)y * (uint32_t)g_capture_stride,
@@ -174,13 +187,36 @@ screen_capture_frame(uint8_t *dest,
     return 0;
 }
 
+/*
+ * Fills a shmem framebuffer slot with a simple animated diagonal stripe
+ * pattern - no Screen capture involved at all. Used by --test to check
+ * whether the shmem hand-off + host display path works correctly given
+ * known-good, guaranteed-non-blank content.
+ */
+static void
+fill_test_pattern(uint8_t *dest, uint32_t width, uint32_t height,
+                   uint32_t stride, uint32_t phase)
+{
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t *row = dest + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++) {
+            uint8_t v = (uint8_t)(((x + y + phase) / 8) % 2 ? 0xFF : 0x00);
+            row[x * 4 + 0] = v;                     /* R */
+            row[x * 4 + 1] = (uint8_t)(phase & 0xFF); /* G - cycles over time */
+            row[x * 4 + 2] = (uint8_t)(0xFF - v);     /* B */
+            row[x * 4 + 3] = 0xFF;                    /* A - fully opaque */
+        }
+    }
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    /* 1. Map the factory page (fixed 4KB register window at `loc`) */
+    int test_mode = (argc > 1 && strcmp(argv[1], "--test") == 0);
+
     volatile struct guest_shm_factory *factory =
         mmap_device_memory(NULL, SHM_PAGE_SIZE,
                             PROT_READ | PROT_WRITE, 0,
@@ -196,20 +232,21 @@ main(void)
         return 1;
     }
 
-    /* 1b. Find out the real display resolution before requesting
-     * anything. This never changes across resolutions/reboots without a
-     * recompile - only FB_MAX_WIDTH/HEIGHT (a generous ceiling) is
-     * compiled in. */
-    uint32_t disp_w = 0, disp_h = 0;
-    if (screen_query_display_size(&disp_w, &disp_h) != 0) {
-        fprintf(stderr, "could not determine display size\n");
-        return 1;
+    uint32_t disp_w = 1024, disp_h = 600; /* defaults for --test */
+    if (test_mode && argc > 3) {
+        disp_w = (uint32_t)atoi(argv[2]);
+        disp_h = (uint32_t)atoi(argv[3]);
+    }
+    if (!test_mode) {
+        if (screen_query_display_size(&disp_w, &disp_h) != 0) {
+            fprintf(stderr, "could not determine display size\n");
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "--test mode: using %ux%u, no Screen capture involved\n",
+                disp_w, disp_h);
     }
 
-    /* 2. Ask the vdev to create/attach a region sized to the fixed MAX
-     * ceiling (NOT the real resolution) so the host - which doesn't know
-     * the real resolution until it reads our header after attaching -
-     * always requests the exact same page count and never mismatches. */
     size_t total_size = fb_shm_total_size(FB_MAX_WIDTH, FB_MAX_HEIGHT, FB_BPP);
     uint32_t size_pages = (uint32_t)(total_size / SHM_PAGE_SIZE);
 
@@ -217,7 +254,7 @@ main(void)
     strncpy((char *)factory->name, FB_REGION_NAME, GUEST_SHM_MAX_NAME - 1);
 
     __sync_synchronize();
-    factory->size = size_pages;   /* write triggers create-or-attach */
+    factory->size = size_pages;
     __sync_synchronize();
 
     if (factory->status != GSS_OK) {
@@ -232,7 +269,6 @@ main(void)
 
     munmap_device_memory((void *)factory, SHM_PAGE_SIZE);
 
-    /* 3. Map the actual control page + data region */
     g_region = mmap_device_memory(NULL, total_size,
                                    PROT_READ | PROT_WRITE, 0,
                                    region_paddr);
@@ -248,9 +284,6 @@ main(void)
 
     fprintf(stderr, "our connection index = %u\n", g_ctrl->idx);
 
-    /* 4. Initialize the framebuffer header if we're the first attacher.
-     * Uses the REAL detected resolution (disp_w/disp_h), not the MAX
-     * ceiling used above just for region sizing. */
     if (hdr->magic != FB_MAGIC) {
         uint32_t stride = disp_w * FB_BPP;
         uint32_t buf_sz = stride * disp_h;
@@ -271,19 +304,19 @@ main(void)
         __sync_synchronize();
     }
 
-    /* 5. Set up screen capture at the real resolution we already queried */
-    if (screen_capture_init(disp_w, disp_h) != 0) {
-        fprintf(stderr, "screen capture init failed\n");
-        return 1;
+    if (!test_mode) {
+        if (screen_capture_init(disp_w, disp_h) != 0) {
+            fprintf(stderr, "screen capture init failed\n");
+            return 1;
+        }
     }
 
-    /* 6. Producer loop */
+    fprintf(stderr, "capture initialized; entering producer loop\n");
+    uint32_t heartbeat = 0;
     while (g_running) {
         uint32_t front = hdr->front_index;
         uint32_t reading = hdr->host_reading_index;
 
-        /* Pick any buffer that's neither the current front nor the one
-         * the host is actively copying from right now. */
         uint32_t back_index = FB_INVALID_INDEX;
         for (uint32_t i = 0; i < FB_MAX_BUFFERS; i++) {
             if (i != front && i != reading) {
@@ -292,30 +325,40 @@ main(void)
             }
         }
         if (back_index == FB_INVALID_INDEX) {
-            /* Shouldn't happen with 3 buffers and only 2 forbidden slots,
-             * but don't corrupt anything if it somehow does. */
             usleep(1000);
             continue;
         }
 
         uint8_t *back_buf = (uint8_t *)hdr + hdr->buffer_offset[back_index];
 
-        if (screen_capture_frame(back_buf, hdr->width, hdr->height, hdr->stride) != 0) {
+        int capture_ok;
+        if (test_mode) {
+            fill_test_pattern(back_buf, hdr->width, hdr->height, hdr->stride, heartbeat);
+            capture_ok = 0;
+        } else {
+            capture_ok = screen_capture_frame(back_buf, hdr->width, hdr->height, hdr->stride);
+        }
+
+        if (capture_ok != 0) {
             usleep(33000);
             continue;
         }
 
-        __sync_synchronize();          /* pixel writes land before the flip */
+        __sync_synchronize();
         hdr->frame_seq++;
         hdr->front_index = back_index;
-        __sync_synchronize();          /* header update lands before notify */
+        __sync_synchronize();
 
-        g_ctrl->notify = ~0u;          /* notify all attached clients (host) */
+        g_ctrl->notify = ~0u;
 
-        usleep(33000);                 /* ~30 fps capture pace; tune as needed */
+        if (++heartbeat % 30 == 0) {
+            fprintf(stderr, "guest: published %u frames (frame_seq=%u, front=%u)\n",
+                    heartbeat, hdr->frame_seq, hdr->front_index);
+        }
+
+        usleep(33000);
     }
 
-    /* 7. Cleanup */
     g_ctrl->detach = 1;
     munmap_device_memory(g_region, g_region_size);
     return 0;

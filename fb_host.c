@@ -13,6 +13,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -42,7 +43,7 @@ screen_display_init(uint32_t width, uint32_t height)
         return -1;
     }
 
-    int format = SCREEN_FORMAT_RGBA8888;
+    int format = SCREEN_FORMAT_RGBX8888; /* ignore alpha entirely - always opaque */
     screen_set_window_property_iv(g_win, SCREEN_PROPERTY_FORMAT, &format);
 
     int usage = SCREEN_USAGE_WRITE | SCREEN_USAGE_NATIVE;
@@ -94,8 +95,50 @@ screen_display_frame(const uint8_t *src, uint32_t width, uint32_t height, uint32
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--test") == 0) {
+        /* Self-test: exercises the exact same window-creation code path
+         * as the real pipeline, but skips shmem/hyp_shm entirely. If
+         * this doesn't show a solid color on the physical display, the
+         * bug is in Screen/window setup, not in fb_guest or the shmem
+         * plumbing - which the earlier heartbeat logs already showed
+         * working correctly frame-for-frame. */
+        uint32_t test_w = 1024, test_h = 600;
+        if (argc > 3) {
+            test_w = (uint32_t)atoi(argv[2]);
+            test_h = (uint32_t)atoi(argv[3]);
+        }
+
+        fprintf(stderr, "--test: creating a %ux%u window and filling it "
+                        "solid green for 15 seconds...\n", test_w, test_h);
+
+        if (screen_display_init(test_w, test_h) != 0) {
+            fprintf(stderr, "--test: screen display init failed\n");
+            return 1;
+        }
+
+        /* Fill the whole window buffer directly - no memcpy from shmem,
+         * no alpha ambiguity (RGBX8888 ignores the byte anyway), just a
+         * flat color written straight into the render buffer. */
+        for (uint32_t y = 0; y < test_h; y++) {
+            uint8_t *row = g_win_ptr + (size_t)y * (uint32_t)g_win_stride;
+            for (uint32_t x = 0; x < test_w; x++) {
+                row[x * 4 + 0] = 0x00; /* B */
+                row[x * 4 + 1] = 0xFF; /* G */
+                row[x * 4 + 2] = 0x00; /* R */
+                row[x * 4 + 3] = 0xFF; /* X/unused, but keep it 0xFF */
+            }
+        }
+
+        int dirty[4] = { 0, 0, (int)test_w, (int)test_h };
+        screen_post_window(g_win, g_win_buf, 1, dirty, 0);
+
+        fprintf(stderr, "--test: posted. Check the physical display now.\n");
+        sleep(15);
+        return 0;
+    }
+
     size_t region_size = fb_shm_total_size(FB_MAX_WIDTH, FB_MAX_HEIGHT, FB_BPP);
     unsigned attach_pages = (unsigned)(region_size / SHM_PAGE_SIZE);
 
@@ -152,8 +195,21 @@ main(void)
 
             frame_count++;
             if (frame_count % 60 == 0) {
-                fprintf(stderr, "displayed %u frames (seq=%u, buf_idx=%u)\n",
-                        frame_count, last_seq, idx);
+                /* Sample a handful of pixels to check whether this is real
+                 * varying image data or just blank/constant bytes. */
+                uint32_t mid_row = hdr->height / 2;
+                uint8_t *p0 = frame + 0;
+                uint8_t *p1 = frame + (size_t)mid_row * hdr->stride;
+                uint8_t *p2 = frame + (size_t)(hdr->height - 1) * hdr->stride
+                                    + (size_t)(hdr->width - 1) * FB_BPP;
+                fprintf(stderr,
+                    "displayed %u frames (seq=%u, buf_idx=%u) "
+                    "px[0,0]=%02x%02x%02x%02x px[mid]=%02x%02x%02x%02x "
+                    "px[last]=%02x%02x%02x%02x\n",
+                    frame_count, last_seq, idx,
+                    p0[0], p0[1], p0[2], p0[3],
+                    p1[0], p1[1], p1[2], p1[3],
+                    p2[0], p2[1], p2[2], p2[3]);
             }
         }
         usleep(15000);
